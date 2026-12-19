@@ -1,0 +1,234 @@
+#!/usr/bin/env python3
+"""
+Run the MISMIP+ metrics for every run listed in PANELS (SSA, BP, FS; Ice1r and Ice1ra;
+four viscosity cases) and write
+  metrics_out/<case>_<model>_<exp>.csv     one CSV per run
+  metrics_out/summary.csv                  one row per run
+  metrics_out/results_table.tex            LaTeX tabular for the Results chapter
+  metrics_out/ts_xgl.png, ts_Ag.png, ts_Vf.png   time series, one panel per viscosity case
+
+Setup (in the same folder):
+  * mismip_metrics_bp_fs.py   the metrics script (latest version, with --thickness-from)
+  * panels_config.py          a file that contains only your PANELS = [ ... ] list
+
+Usage:
+  python run_all_metrics.py --check          # count files per run, no computation
+  python run_all_metrics.py                  # compute everything (existing CSVs are reused)
+  python run_all_metrics.py --force          # recompute everything
+  python run_all_metrics.py --only BP        # only one model (SSA, BP or FS)
+
+Notes:
+  * The grounding line is always found with the flotation criterion.
+  * Time: files are spaced DT years apart (default 20 timesteps x 30 days = 1.642 a).
+    Ice1ra time continues from the end of the matching Ice1r run. If a run has a different
+    output interval, add  "dt": <years>  to its entry in PANELS.
+"""
+import argparse
+import contextlib
+import glob
+import importlib
+import io
+import os
+import re
+import sys
+
+import numpy as np
+
+DT_DEFAULT = 20 * 30 / 365.25
+COLORS = {"SSA": "tab:blue", "BP": "tab:red", "FS": "tab:green"}
+MODELS = ["SSA", "BP", "FS"]
+EXPS = ["1r", "1ra"]
+WANTED = {"zs": ["zs"], "zb": ["zb"], "h": ["h"], "mask": ["groundedmask"]}
+
+
+def case_key(title):
+    n = re.search(r"n\s*=\s*(\d+)", title).group(1)
+    a = "10A" if "10A" in title else "A"
+    return f"n{n}_{a}"
+
+
+def case_label(title):
+    n = re.search(r"n\s*=\s*(\d+)", title).group(1)
+    return n, ("10A" if "10A" in title else "original")
+
+
+def list_files(pattern, mm):
+    files = sorted(glob.glob(pattern), key=mm.file_index)
+    return [f for f in files if f.endswith((".pvtu", ".vtu"))]
+
+
+def compute_run(mm, files, dt, t0, grid_dx):
+    rows = []
+    noted = False
+    for i, f in enumerate(files):
+        x, y, fields = mm.read_nodes(f, WANTED)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            xgl, A_g, V_f = mm.compute_metrics(
+                x, y, fields, dx=grid_dx, mask_from="flotation",
+                grounded_negative=True, thickness_from="auto")
+        if "warning" in buf.getvalue() and not noted:
+            print("    note: zs/zb fields differ from the mesh geometry (expected for FS); "
+                  "mesh geometry was used")
+            noted = True
+        rows.append((t0 + i * dt, xgl, A_g, V_f))
+        print(f"    {os.path.basename(f):28s} t={t0 + i * dt:7.2f} a  xgl={xgl:8.2f} km  "
+              f"Ag={A_g:9.1f} km2")
+    return np.array(rows, dtype=float)
+
+
+def write_csv(path, arr):
+    with open(path, "w") as fh:
+        fh.write("time_a,xgl_y0_km,Ag_km2,Vf_m3,Vf_km3\n")
+        for t, xgl, a, v in arr:
+            fh.write(f"{t:.4f},{xgl:.4f},{a:.3f},{v:.6e},{v / 1e9:.4f}\n")
+
+
+def read_csv(path):
+    d = np.genfromtxt(path, delimiter=",", names=True)
+    return np.column_stack([d["time_a"], d["xgl_y0_km"], d["Ag_km2"], d["Vf_m3"]])
+
+
+def summarize(arr, ref_xgl=None):
+    t, xgl, ag, vf = arr[:, 0], arr[:, 1], arr[:, 2], arr[:, 3]
+    ok = np.isfinite(xgl)
+    s = {"xgl_start": xgl[ok][0], "xgl_end": xgl[ok][-1]}
+    s["retreat_km"] = s["xgl_start"] - s["xgl_end"]
+    s["rate_km_a"] = -np.polyfit(t[ok], xgl[ok], 1)[0] if ok.sum() >= 2 else np.nan
+    s["total_retreat_km"] = (ref_xgl - s["xgl_end"]) if ref_xgl is not None else s["retreat_km"]
+    s["dAg_km2"] = ag[-1] - ag[0]
+    s["dVf_km3"] = (vf[-1] - vf[0]) / 1e9
+    s["dVf_pct"] = 100.0 * (vf[-1] - vf[0]) / vf[0]
+    s["t_end"] = t[-1]
+    return s
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--config", default="panels_config", help="module that defines PANELS")
+    p.add_argument("--metrics", default="mismip_metrics_bp_fs", help="metrics script (module name)")
+    p.add_argument("--out", default="metrics_out")
+    p.add_argument("--grid-dx", type=float, default=500.0)
+    p.add_argument("--only", choices=MODELS)
+    p.add_argument("--check", action="store_true", help="only count files, do not compute")
+    p.add_argument("--force", action="store_true", help="recompute even if the CSV exists")
+    args = p.parse_args()
+
+    sys.path.insert(0, os.getcwd())
+    PANELS = importlib.import_module(args.config).PANELS
+    mm = importlib.import_module(args.metrics)
+    os.makedirs(args.out, exist_ok=True)
+
+    results = {}  # (case, model, exp) -> array
+    for panel in PANELS:
+        key = case_key(panel["title"])
+        for model in MODELS:
+            if args.only and model != args.only:
+                continue
+            t_end_1r = 0.0
+            first_xgl = None
+            for entry in sorted(panel.get(model, []), key=lambda e: e["label"] != "1r"):
+                exp = entry["label"]
+                dt = entry.get("dt", DT_DEFAULT)
+                files = list_files(entry["path"], mm)
+                tag = f"{key}_{model}_{exp}"
+                if not files:
+                    print(f"[{tag}] WARNING: no .pvtu files found at {entry['path']}")
+                    continue
+                t0 = t_end_1r if exp == "1ra" else 0.0
+                if args.check:
+                    print(f"[{tag}] {len(files)} files, spans {(len(files) - 1) * dt:.1f} a "
+                          f"(dt={dt:.3f})")
+                    continue
+                csv = os.path.join(args.out, tag + ".csv")
+                if os.path.exists(csv) and not args.force:
+                    print(f"[{tag}] using existing {csv}")
+                    arr = read_csv(csv)
+                    # keep time continuous for 1ra if the 1r run exists
+                    if exp == "1ra" and t_end_1r > 0 and abs(arr[0, 0] - t_end_1r) > 1e-6:
+                        arr[:, 0] += t_end_1r - arr[0, 0]
+                else:
+                    print(f"[{tag}] {len(files)} files")
+                    arr = compute_run(mm, files, dt, t0, args.grid_dx)
+                    write_csv(csv, arr)
+                results[(key, model, exp)] = arr
+                if exp == "1r":
+                    t_end_1r = arr[-1, 0]
+                    first_xgl = arr[np.isfinite(arr[:, 1]), 1][0]
+    if args.check:
+        return
+
+    # ---- summary table
+    rows = []
+    for panel in PANELS:
+        key = case_key(panel["title"])
+        n, a = case_label(panel["title"])
+        for model in MODELS:
+            ref = None
+            if (key, model, "1r") in results:
+                a1 = results[(key, model, "1r")]
+                ref = a1[np.isfinite(a1[:, 1]), 1][0]
+            for exp in EXPS:
+                if (key, model, exp) not in results:
+                    continue
+                s = summarize(results[(key, model, exp)], ref)
+                rows.append((key, model, n, a, exp, s))
+    with open(os.path.join(args.out, "summary.csv"), "w") as fh:
+        fh.write("case,model,n,A,exp,xgl_start_km,xgl_end_km,retreat_km,total_retreat_from_1r_start_km,"
+                 "rate_km_per_a,dAg_km2,dVf_km3,dVf_pct,t_end_a\n")
+        for key, model, n, a, exp, s in rows:
+            fh.write(f"{key},{model},{n},{a},{exp},{s['xgl_start']:.2f},{s['xgl_end']:.2f},"
+                     f"{s['retreat_km']:.2f},{s['total_retreat_km']:.2f},{s['rate_km_a']:.3f},"
+                     f"{s['dAg_km2']:.0f},{s['dVf_km3']:.1f},{s['dVf_pct']:.3f},{s['t_end']:.1f}\n")
+
+    # ---- LaTeX table
+    with open(os.path.join(args.out, "results_table.tex"), "w") as fh:
+        fh.write("\\begin{table}[htbp]\n  \\centering\n")
+        fh.write("  \\caption{Summary of the melt experiments. $x_{gl}$ is the mid-channel grounding "
+                 "line position at the end of each experiment, the retreat is measured from the start "
+                 "of the experiment, and $\\Delta A_g$ and $\\Delta V_f$ are the changes over the experiment.}\n")
+        fh.write("  \\label{tab:summary}\n  \\begin{tabular}{llllrrrrr}\n    \\hline\n")
+        fh.write("    Stress & $n$ & $A$ & Exp. & $x_{gl}(y{=}0)$ (km) & Retreat (km) & "
+                 "Rate ($\\mathrm{km\\,a^{-1}}$) & $\\Delta A_g$ ($\\mathrm{km^2}$) & "
+                 "$\\Delta V_f$ ($\\mathrm{km^3}$) \\\\\n    \\hline\n")
+        for key, model, n, a, exp, s in rows:
+            fh.write(f"    {model} & {n} & {a} & Ice{exp} & {s['xgl_end']:.1f} & "
+                     f"{s['retreat_km']:.1f} & {s['rate_km_a']:.2f} & {s['dAg_km2']:.0f} & "
+                     f"{s['dVf_km3']:.0f} \\\\\n")
+        fh.write("    \\hline\n  \\end{tabular}\n\\end{table}\n")
+
+    # ---- time series figures
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    for col, ylabel, name in [(1, r"$x_{gl}(y=0)$ (km)", "xgl"),
+                              (2, r"Grounded area $A_g$ (km$^2$)", "Ag"),
+                              (3, r"Volume above floatation $V_f$ (km$^3$)", "Vf")]:
+        fig, axes = plt.subplots(2, 2, figsize=(11, 7), sharex=True)
+        for ax, panel in zip(axes.ravel(), PANELS):
+            key = case_key(panel["title"])
+            for model in MODELS:
+                for exp, ls in [("1r", "-"), ("1ra", "--")]:
+                    arr = results.get((key, model, exp))
+                    if arr is None:
+                        continue
+                    y = arr[:, col] / (1e9 if col == 3 else 1.0)
+                    ax.plot(arr[:, 0], y, ls, color=COLORS[model],
+                            label=f"{model} Ice{exp}")
+            ax.set_title(panel["title"].replace("original stress", "original A"))
+            ax.grid(alpha=0.3)
+            ax.set_ylabel(ylabel)
+        for ax in axes[-1]:
+            ax.set_xlabel("Time (a)")
+        axes[0, 0].legend(fontsize=8)
+        fig.tight_layout()
+        out = os.path.join(args.out, f"ts_{name}.png")
+        fig.savefig(out, dpi=200)
+        print(f"Saved {out}")
+
+    print(f"\nWrote {os.path.join(args.out, 'summary.csv')} and results_table.tex")
+
+
+if __name__ == "__main__":
+    main()

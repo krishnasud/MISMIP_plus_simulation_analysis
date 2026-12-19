@@ -1,0 +1,380 @@
+
+!--------------------------------------------------------
+!---LUA BEGIN
+! assert(loadfile('../BlIP.lua'))()
+!---LUA END
+
+$SCALARS_INTERVAL=1
+
+!--------------------------------------------------------
+$name="SSA_r"
+!$dt = 10.0 / 360.0
+!$dt = #864000.0 / yearinsec ! 10 days
+$dt = #2592000.0 / yearinsec ! 30 days
+
+Header
+  Mesh DB "." "fine_test_128"
+End
+
+!--------------------------------------------------------
+Constants
+  Sea Level = Real 0.0
+  Water Density = Real #rhow
+  Ice density = Real #rhoi
+End
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+Simulation
+
+  Coordinate System  = Cartesian 2D
+  Simulation Type = "Transient"
+  Simulation Timing = Logical True
+  Timestepping Method = "bdf"
+  BDF Order = 2
+  
+  Timestep Intervals(1) = 200 !1200
+  Timestep Sizes(1) = Real $dt
+  Output Intervals = 20
+
+  Steady State Max Iterations = 1
+  Steady State Min Iterations = 1
+
+  OutPut File = "$name$.result"
+  max output level = 8
+End
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+Body 1
+  Equation = 1
+  Material = 1
+  Body Force = 1
+  Initial Condition = 1
+End
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+Initial Condition 1
+  meltRate = real 0.0  
+  ! bedrock = Variable Coordinate 1, Coordinate 2
+  !   Real Lua "mismip_bedrock(tx[0], tx[1])"
+End
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+Body Force 1
+  Flow BodyForce 1 = Real 0.0
+  Flow BodyForce 2 = Real 0.0
+  Flow BodyForce 3 = Real #gravity
+
+! Sign convention:
+! Negative is ablation and positive is accumulation. On the lower surface
+! this is the opposite to the Full Stokes & free surface solver approach
+! (where the outward normal direction is positive). We're going with
+! the SSA/thickness solver convention, because we're using the same geometry
+! evolution code.
+  Top Surface Accumulation = Real 0.3
+  Bottom Surface Accumulation  = Equals meltRate
+
+  ! H internal limiters (Thickness solver)
+  H Lower Limit = Real #MINH
+  
+End
+
+!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+Material 1
+  Sea level = Real 0.0
+  Density =  Real #rhoi
+  SSA Mean Density = Real #rhoi
+
+!  Using A = 15.4666 MPa⁻³a⁻¹ and n = 3:
+!  SSA Mean Viscosity = (2A)^(-1/3) ≈ 0.3186 MPa·a^(1/3)
+  SSA Mean Viscosity = Real 0.3186
+  Viscosity Exponent = Real #1.0/nn
+
+  Critical Shear Rate = Real 1.0e-10
+
+  SSA Critical Thickness = Real #MINH
+
+!  SSA Friction Law = String "linear"
+!  SSA Friction Law = String "budd"
+
+  SSA Friction Law = String "Weertman"
+  SSA Friction Exponent = Real #1.0/3.0
+  SSA Friction Parameter = Real 0.02
+  SSA Friction Linear Velocity = Real 0.00001
+
+End
+
+! read in geometry from spun up state
+Solver 1
+  Exec Solver = "Before all"
+  Equation = "GridDataReader"
+  Procedure = "GridDataReader" "GridDataReader"
+  Filename = File "viscosity_exp/end_geom/FineSpunupGeom_SSA_1r_0.nc"
+!  Filename = File "VTUoutputs_SSA_sif_new/CoarseSpunupGeom.nc"
+  X Dim Name = String "x"
+  Y Dim Name = String "y"
+  Variable 1 = String "h"
+  Variable 2 = String "zs"
+  Variable 3 = String "zb"
+  Variable 4 = String "groundedmask"
+  Variable 5 = String "ssavelocity_1"
+  Target Variable 5 = String "horizontal velocity 1"
+  Variable 6 = String "ssavelocity_2"
+  Target Variable 6 = String "horizontal velocity 2"
+  Variable 7 = String "bedrock"
+End
+
+!#-----------------------------------------------------------------------
+!#                          FLOTATION SOLVER
+!#-----------------------------------------------------------------------
+!# SOLVER to apply flotation
+!#     - input  : * H
+!#                * bedrock
+!#                * ice and water density
+!#
+!#     - option : * GL integration points number to increase precision when computing
+!#                  the grounded/floating area of partially floated element precision. 
+!#                  20 is choosen by consistency with SSA solver
+!#
+!#     - principal output  : * groundedmask [-1 afloat, 0 grounded, 1 grounded] (nodal)
+!#     - optional  outputs : * surface elevation (nodal)
+!#                           * ice shelf draft (nodal)
+!#                           * height above flotation (nodal)
+!#                           * ice mask [0 no ice, 1 ice] (elemental)
+!#                           * grounded fraction [] (elemental)
+!#                           * floating fraction [] (elemental)
+!#-----------------------------------------------------------------------
+
+Solver 2
+  exec solver = after timestep
+  Equation = "Flotation"
+  Procedure = "ElmerIceSolvers" "Flotation"
+
+  ! primary variable
+  Variable = GroundedMask
+
+  ! options
+  GL integration points number = Integer 20
+
+  ! secondary variables (output): surface and base altitude, heigh above flotation
+  !                               ice mask, floated and grounded fraction
+  Exported Variable 1 = zs
+  Exported Variable 2 = zb
+  Exported Variable 3 = haf
+
+  compute ice area fractions = Logical TRUE
+  Exported Variable 4 = -elem "sftgif" 
+  Exported Variable 5 = -elem "sftgrf"  
+  Exported Variable 6 = -elem "sftflf"  
+End
+
+!#-----------------------------------------------------------------------
+!#                          SSA SOLVER
+!#-----------------------------------------------------------------------
+!# SOLVER to compute SSA velocity
+!#     - input  : * Material section nned to contain the friction law parameters (see doc)
+!#
+!#     - option : * GL integration points number to increase precision when computing
+!#                  the grounded/floating area of partially floated element precision. 
+!#
+!#     - principal output  : * SSA velocity [XXX] (nodal)
+!#     - optional  outputs : * transport across GL [m/s ???] (element)
+!#                           * transport across calving front [m/s ???] (element)
+!#                           * element average basal stress [???] (element)
+!#                           * effective friction coefficient [???] (nodal)
+!#
+!#     - comments: * Friction law defined in material section
+!#-----------------------------------------------------------------------
+Solver 3
+
+  Equation = "SSA"
+  Procedure = "ElmerIceSolvers" "SSABasalSolver"
+
+  ! primary variable
+  Variable = -dofs 2 "SSAVelocity"
+
+  !Linear System Use Hypre = Logical True
+  !Linear System Solver = Iterative
+  !Linear System Iterative Method = "FlexGMRes"
+  !Linear System Max Iterations = 1000
+  !Linear System Convergence Tolerance = 1.0E-08
+  !Linear System Abort Not Converged = True
+  !Linear System Residual Output = 1
+  !Linear System Preconditioning = "boomeramg"
+
+  Linear System Solver = Direct
+  Linear System Direct Method = MUMPS
+
+  Nonlinear System Max Iterations = 50
+  Nonlinear System Convergence Tolerance = 1.0e-05
+  Nonlinear System Newton After Iterations = 15
+  Nonlinear System Newton After Tolerance = 1.0e-04
+!  Nonlinear System Relaxation Factor = 0.5
+!  Nonlinear System Abort Not Converged = Logical True
+
+  Bulk Assembly Timing = Logical True
+  Linear System Timing = Logical True
+  Linear System Timing Cumulative = Logical True
+
+  Steady State Convergence Tolerance = 1.0e-3
+
+  ! GL subgrid element
+  Sub-Element GL parameterization = Logical True
+  GL integration points number = Integer 20
+
+  velocity norm limit = Real 30000.0
+
+  ! Secondary variable (output)
+  ! grounding line flux [m/s] wrt cell area
+  Compute grounding line flux = Logical TRUE
+  Exported Variable 1 = -elem "ligroundf"
+
+  ! calving front flux [m/s] wrt cell area
+  Compute calving front flux = Logical TRUE
+  Exported Variable 2 = -elem "calving_front_flux"
+
+ ! if variables with this names exist compute the
+ ! element average basal stress
+ ! and nodal effective friction coefficient
+  Exported Variable 3 = -elem "strbasemag"  
+  Exported Variable 4 = "Ceff"              
+
+  Exported Variable 5 = -dofs 1 bedrock
+  Exported Variable 6 = -dofs 1 meltRate
+  
+  Update Exported Variables = Logical True
+End
+
+!#-----------------------------------------------------------------------
+!#                          THICKNESS SOLVER
+!#-----------------------------------------------------------------------
+!# SOLVER to compute H evolution
+!#     - input  : * SSA velocity
+!#                * BMB
+!#                * SMB
+!#
+!#     - principal output  : * H [XXX] (nodal)
+!#     - optional  outputs : * dh/dt (H velocity) [???] (nodal)
+!#                           * element averaged surface mass balance [XXX, >0 blabla](elemental)
+!#                           * element averaged basal mass balance [XXX, >0 blabla] (elemental)
+!#-----------------------------------------------------------------------
+Solver 4
+  exec solver = after timestep
+  Equation = "Thickness"
+  Procedure = "ElmerIceSolvers" "ThicknessSolver"
+
+  ! primary variable
+  Variable = -dofs 1 "H"
+
+  Sub-Element GL melting = Logical True
+  GL integration points number = Integer 20
+
+  ! calculate dH/dt : elmerinternal routines
+  Calculate Velocity = Logical True
+
+  Linear System Solver = Iterative
+  Linear System Iterative Method = "BiCGStab"
+  Linear System Max Iterations = 1000
+  Linear System Convergence Tolerance = 1.0E-12
+  Linear System Abort Not Converged = Logical True
+  Linear System Residual Output = 1
+  Linear System Preconditioning = "ILU0"
+  
+  Nonlinear System Max Iterations = 15
+  Nonlinear System Convergence Tolerance  = 1.0e-08
+!  Nonlinear System Relaxation Factor = 1.00
+
+  Bulk Assembly Timing = Logical True
+  Linear System Timing = Logical True
+  Linear System Timing Cumulative = Logical True
+
+  Steady State Convergence Tolerance = 1.0e-6
+
+  Stabilization Method = Stabilized
+  Transient Stabilisation = logical true
+  Apply Dirichlet = Logical FALSE
+  Apply Limiter = Logical TRUE
+  Calculate Loads = Logical TRUE
+
+  Flow Solution Name = String "SSAVelocity"
+
+  ! secondary variables (output): averaged surface and basal mass balance
+  Compute averaged mass balances = Logical True
+
+  Exported Variable 1 = -elem acabf
+  Exported Variable 2 = -elem libmassbf
+  Exported Variable 3 = -elem FFI  !fraction of floating integration points only used for SEM3
+    
+End
+
+
+Solver 5
+  Exec Solver = After Timestep
+
+  Equation = "Save Scalars"
+  Procedure = File "SaveData" "SaveScalars"
+
+  Parallel Reduce = logical True
+
+  Filename = File "scalars_$name$.dat"
+
+  Variable 1 = "Time"
+
+  Variable 2 = "H"
+  Operator 2 = "volume"
+  Operator 3 = "int"
+
+  Variable 4 = "H Velocity"
+  Operator 4 = "int"
+
+  Variable 5 = "H loads"
+  operator 5 = "sum"
+
+  Variable 6 = "h velocity"
+  operator 6 = max
+  operator 7 = min
+
+  Variable 8 = "ssavelocity"
+  operator 8 = max
+  operator 9 = min
+
+End
+
+Solver 6
+  Exec Solver = String "after saving"
+  Equation = String "ResultOutput"
+  Procedure = File "ResultOutputSolve" "ResultOutputSolver"
+  Save Geometry Ids = Logical True
+  Output File Name = File $name
+  Output Format = String "vtu"
+  Output Directory = File "viscosity_exp/1ra_results/VTUoutputs_SSA_1ra_visc_0"
+  Vtu Format = Logical True
+End
+
+
+!--------------------------------------------------------
+Equation 1
+  Active Solvers (6) = 1 2 3 4 5 6
+End
+
+!--------------------------------------------------------
+Boundary Condition 1
+  Name = "upstream"
+  Target Boundaries(1)  = 1
+
+  ssavelocity 1 = Real 0.0
+  ssavelocity 2 = Real 0.0
+End
+
+Boundary Condition 2
+  Name = "Ice Front"
+  Target Boundaries = 2
+
+  Calving Front = logical true
+End
+
+Boundary Condition 3
+  Name = "sidewall"
+  Target Boundaries(2)  = 3 4
+
+  ssavelocity 2 = Real 0.0
+End
